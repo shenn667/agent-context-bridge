@@ -119,11 +119,11 @@ def install_claude_hook(
         )
 
     atomic_write(settings_path, json.dumps(existing, indent=2) + "\n")
-    # M1: explicit restrictive perms on the hook settings file (best-effort).
+    # Restrictive perms on the hook settings file (best-effort).
     try:
         import os as _os
-
-        _os.chmod(settings_path, 0o600)
+        from agent_context_bridge.utils import SECURE_FILE_MODE
+        _os.chmod(settings_path, SECURE_FILE_MODE)
     except OSError:
         pass
     return settings_path

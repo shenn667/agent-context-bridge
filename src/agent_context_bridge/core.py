@@ -3,12 +3,23 @@
 import hashlib
 import json
 import os
+import time
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Optional, Dict, Any, Tuple
 
-from agent_context_bridge.utils import estimate_tokens, atomic_write, sanitize_agent_name
+from agent_context_bridge.utils import (
+    estimate_tokens,
+    atomic_write,
+    sanitize_agent_name,
+    ensure_secure_umask,
+    secure_mkdir,
+    SECURE_DIR_MODE,
+    SECURE_FILE_MODE,
+)
+
+ensure_secure_umask()
 
 
 # Hardening limits (step 2): shared validation caps.
@@ -26,13 +37,72 @@ MAX_SEARCH_LIMIT = 100
 #: Agent targets reported by ``status`` (§2.2).
 STATUS_TARGETS = ("hermes", "claude", "opencode", "codex")
 
+DEFAULT_STATE_TTL_DAYS = 14
+# Legacy dir name, kept for backward compatibility of imports.
+STATE_DIR_NAME = "acb"
+#: Portable state dir name under XDG_STATE_HOME / ~/.local/state.
+STATE_APP_NAME = "agent-context-bridge"
+REJECTED_PATCHES_FILE = "rejected_patches.jsonl"
+
 
 def _secure_chmod(path: Path, mode: int) -> None:
-    """Best-effort chmod (M1: 0o700 dir, 0o600 files). Never raises."""
+    """Best-effort chmod (0700 dir, 0600 files). Never raises."""
     try:
         os.chmod(path, mode)
     except OSError:
         pass
+
+
+def get_state_dir() -> Path:
+    """Portable ACB runtime state dir (0700, TTL 14 days, atomic 0600 files).
+
+    Resolution order:
+      1. ``ACB_STATE_DIR`` env var when set and non-empty,
+      2. ``$XDG_STATE_HOME/agent-context-bridge`` when ``XDG_STATE_HOME`` is set,
+      3. ``~/.local/state/agent-context-bridge`` otherwise.
+    """
+    override = os.environ.get("ACB_STATE_DIR")
+    if override and override.strip():
+        base = Path(override.strip()).expanduser()
+    else:
+        xdg = os.environ.get("XDG_STATE_HOME")
+        if xdg and xdg.strip():
+            base = Path(xdg.strip()).expanduser() / STATE_APP_NAME
+        else:
+            base = Path.home() / ".local" / "state" / STATE_APP_NAME
+    secure_mkdir(base, SECURE_DIR_MODE)
+    return base
+
+
+def gc_state_dir(max_age_days: int = DEFAULT_STATE_TTL_DAYS, now: Optional[float] = None) -> Dict[str, int]:
+    """Prune old files from dedicated ACB state dir (TTL 14 days by default)."""
+    state_dir = get_state_dir()
+    cutoff = (time.time() if now is None else now) - (max_age_days * 86400)
+    removed = 0
+    scanned = 0
+    if not state_dir.exists():
+        return {"scanned": 0, "removed": 0}
+    for child in state_dir.rglob("*"):
+        if not child.is_file():
+            continue
+        scanned += 1
+        try:
+            if child.stat().st_mtime < cutoff:
+                child.unlink()
+                removed += 1
+        except OSError:
+            continue
+    return {"scanned": scanned, "removed": removed}
+
+
+def _boolish(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "y", "on"}
+    return False
 
 
 def _validate_record_fields(agent, topic, summary, details, tags) -> None:
@@ -166,6 +236,94 @@ def search_records(
     return hits, skipped
 
 
+def normalize_rejected_patch(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize/validate a rejected patch entry to the required schema."""
+    if not isinstance(entry, dict):
+        raise ValueError("rejected patch entry must be an object.")
+    required = ("attempt", "diff_hash", "reason", "regressed", "at")
+    missing = [k for k in required if k not in entry]
+    if missing:
+        raise ValueError(f"rejected patch missing required field(s): {', '.join(missing)}")
+    attempt_raw = entry.get("attempt")
+    if attempt_raw is None:
+        raise ValueError("rejected patch 'attempt' must be an integer >= 1.")
+    try:
+        attempt = int(attempt_raw)
+    except (TypeError, ValueError):
+        raise ValueError("rejected patch 'attempt' must be an integer >= 1.")
+    if attempt < 1:
+        raise ValueError("rejected patch 'attempt' must be >= 1.")
+    diff_hash = str(entry.get("diff_hash") or "").strip()
+    reason = str(entry.get("reason") or "").strip()
+    at = str(entry.get("at") or "").strip()
+    if not diff_hash:
+        raise ValueError("rejected patch 'diff_hash' must not be empty.")
+    if not reason:
+        raise ValueError("rejected patch 'reason' must not be empty.")
+    if not at:
+        raise ValueError("rejected patch 'at' must not be empty.")
+    regressed = _boolish(entry.get("regressed"))
+    normalized = {
+        "attempt": attempt,
+        "diff_hash": diff_hash,
+        "reason": reason,
+        "regressed": regressed,
+        "at": at,
+    }
+    # Preserve extra fields for forward compatibility (non-breaking, additive).
+    for k, v in entry.items():
+        if k not in normalized:
+            normalized[k] = v
+    return normalized
+
+
+def load_rejected_patches(store: "MemoryStore", limit: int = 10) -> Tuple[List[Dict[str, Any]], int]:
+    """Load rejected patches newest-first. Returns (patches, skipped)."""
+    if limit is None:
+        limit = 10
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = 10
+    limit = max(0, min(limit, MAX_LIST_LIMIT))
+    path = store.rejected_patches_file
+    if not path.exists():
+        return [], 0
+    items: List[Dict[str, Any]] = []
+    skipped = 0
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                    items.append(normalize_rejected_patch(obj))
+                except Exception:
+                    skipped += 1
+    except OSError:
+        return [], skipped
+    items.reverse()
+    return items[:limit], skipped
+
+
+def append_rejected_patch(store: "MemoryStore", patch: Dict[str, Any]) -> Dict[str, Any]:
+    """Append a normalized rejected patch to the store (atomic/perms-safe file)."""
+    store.initialize()
+    normalized = normalize_rejected_patch(patch)
+    path = store.rejected_patches_file
+    existing, _ = load_rejected_patches(store, limit=MAX_LIST_LIMIT)
+    # Rebuild file oldest-first for append-only JSONL semantics.
+    oldest = list(reversed(existing))
+    oldest.append(normalized)
+    lines = [json.dumps(item, ensure_ascii=False) + "\n" for item in oldest]
+    atomic_write(path, "".join(lines))
+    _secure_chmod(path, SECURE_FILE_MODE)
+    store._write_state_metadata()
+    return normalized
+
+
 def get_status(store: "MemoryStore") -> Dict[str, Any]:
     """Read-only workspace diagnostic (§2.2). Never creates the store."""
     workspace = str(store.workspace)
@@ -288,8 +446,9 @@ def prune_records(
         kept_recs = [rec for i, rec in enumerate(oldest) if i not in prune_idx]
         lines = [json.dumps(asdict(rec), ensure_ascii=False) + "\n" for rec in kept_recs]
         atomic_write(store.records_file, "".join(lines))
-        _secure_chmod(store.records_file, 0o600)
+        _secure_chmod(store.records_file, SECURE_FILE_MODE)
         store.sync_markdown()
+        store._write_state_metadata()
 
     result: Dict[str, Any] = {
         "pruned": len(prune_idx),
@@ -373,14 +532,18 @@ class MemoryStore:
         self.bridge_dir = self.workspace / ".agent_bridge"
         self.records_file = self.bridge_dir / "records.jsonl"
         self.summary_md = self.bridge_dir / "SHARED_CONTEXT.md"
+        self.rejected_patches_file = self.bridge_dir / REJECTED_PATCHES_FILE
+        self.state_dir = get_state_dir()
 
     def initialize(self) -> Path:
         """Create directory structure and initialize files if missing."""
+        ensure_secure_umask()
         self.bridge_dir.mkdir(parents=True, exist_ok=True)
-        _secure_chmod(self.bridge_dir, 0o700)
+        _secure_chmod(self.bridge_dir, SECURE_DIR_MODE)
+        self.state_dir = get_state_dir()
         if not self.records_file.exists():
             atomic_write(self.records_file, "")
-        _secure_chmod(self.records_file, 0o600)
+        _secure_chmod(self.records_file, SECURE_FILE_MODE)
         if not self.summary_md.exists():
             header = (
                 "# 🧠 Shared Agent Context\n"
@@ -388,8 +551,29 @@ class MemoryStore:
                 "> Shared across Hermes, Claude Code, OpenCode, and Codex.\n\n"
             )
             atomic_write(self.summary_md, header)
-        _secure_chmod(self.summary_md, 0o600)
+        _secure_chmod(self.summary_md, SECURE_FILE_MODE)
+        if not self.rejected_patches_file.exists():
+            atomic_write(self.rejected_patches_file, "")
+        _secure_chmod(self.rejected_patches_file, SECURE_FILE_MODE)
+        self._write_state_metadata()
         return self.bridge_dir
+
+    def _state_metadata_path(self) -> Path:
+        ws_hash = hashlib.sha1(str(self.workspace).encode("utf-8")).hexdigest()[:16]
+        return self.state_dir / f"workspace-{ws_hash}.json"
+
+    def _write_state_metadata(self) -> None:
+        try:
+            secure_mkdir(self.state_dir, SECURE_DIR_MODE)
+            payload = {
+                "workspace": str(self.workspace),
+                "bridge_dir": str(self.bridge_dir),
+                "updated_at": _to_zulu(datetime.now(timezone.utc)),
+                "ttl_days": DEFAULT_STATE_TTL_DAYS,
+            }
+            atomic_write(self._state_metadata_path(), json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        except Exception:
+            pass
 
     def add_record(self, record: ContextRecord) -> None:
         """Append a context record and regenerate markdown summary."""
@@ -397,8 +581,9 @@ class MemoryStore:
         # Append to records JSONL
         with open(self.records_file, "a", encoding="utf-8") as f:
             f.write(json.dumps(asdict(record), ensure_ascii=False) + "\n")
-        _secure_chmod(self.records_file, 0o600)
+        _secure_chmod(self.records_file, SECURE_FILE_MODE)
         self.sync_markdown()
+        self._write_state_metadata()
 
     def _load_all(self) -> Tuple[List[ContextRecord], int]:
         """Load all records oldest-first; return ``(records, skipped)``.
@@ -451,7 +636,7 @@ class MemoryStore:
                 parts.append("\n---\n")
 
         atomic_write(self.summary_md, "\n".join(parts))
-        _secure_chmod(self.summary_md, 0o600)
+        _secure_chmod(self.summary_md, SECURE_FILE_MODE)
         return self.summary_md
 
     def snapshot(self) -> BridgeSnapshot:

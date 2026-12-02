@@ -46,6 +46,24 @@ def scan_line(text: str) -> Dict[str, int]:
     return hits
 
 
+def redact(text: Any, mask: str = MASK) -> str:
+    """Redact secrets/PII from text using AUDIT_PATTERNS.
+
+    Returns a string safe for logs/stderr/human diagnostics. Non-string input
+    is stringified. Values are never echoed; only the mask placeholder is kept.
+    """
+    if text is None:
+        return ""
+    s = text if isinstance(text, str) else str(text)
+    redacted = s
+    for rx in AUDIT_PATTERNS.values():
+        try:
+            redacted = rx.sub(mask, redacted)
+        except re.error:
+            continue
+    return redacted
+
+
 def audit_records_file(records_file: Path) -> Dict[str, Any]:
     """Scan a ``records.jsonl`` file; return a JSON-safe report (no values).
 

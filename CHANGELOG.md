@@ -5,6 +5,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-02
+### Changed
+- Portable runtime state dir: `ACB_STATE_DIR` override, else
+  `$XDG_STATE_HOME/agent-context-bridge`, else
+  `~/.local/state/agent-context-bridge` (replaces machine-local path).
+  Keeps 0700 dirs, 0600 files, 0077 umask, 14-day TTL, atomic writes.
+### Fixed
+- Repo hygiene: `.claude/` is now git-ignored and never tracked.
+- No local-machine references remain in `src/`, `tests/`, `README.md`.
+
 ## [0.3.2] - 2026-11-17
 ### Improved
 - Glama TDQS: richer `acb-mcp` tool definitions — `acb_search` now states

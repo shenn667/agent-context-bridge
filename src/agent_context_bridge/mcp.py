@@ -26,7 +26,12 @@ from agent_context_bridge.core import (
     get_status,
     record_to_search_dict,
     search_records,
+    load_rejected_patches,
 )
+from agent_context_bridge.utils import ensure_secure_umask
+from agent_context_bridge.audit import redact
+
+ensure_secure_umask()
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "acb-mcp"
@@ -148,6 +153,12 @@ def _is_within(child: Path, parent: Path) -> bool:
 
 
 def _text_result(payload: Dict[str, Any], is_error: bool = False) -> Dict[str, Any]:
+    if is_error:
+        # Redact error message values only; keep structure machine-readable.
+        safe = {}
+        for k, v in payload.items():
+            safe[k] = redact(v) if isinstance(v, str) else v
+        payload = safe
     out: Dict[str, Any] = {
         "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}]
     }
@@ -183,15 +194,19 @@ def _call_search(args: Dict[str, Any], workspace: Path) -> Dict[str, Any]:
         results, skipped = search_records(store, query, limit=limit, tags=tags, agent=agent)
     except ValueError as exc:
         raise ValueError(str(exc))
+    rejected_patches, rejected_skipped = load_rejected_patches(store, limit=10)
     payload: Dict[str, Any] = {
         "version": get_version(),
         "command": "search",
         "query": query.strip(),
         "count": len(results),
         "results": [record_to_search_dict(r) for r in results],
+        "rejected_patches": rejected_patches,
     }
     if skipped:
         payload["skipped"] = skipped
+    if rejected_skipped:
+        payload["rejected_patches_skipped"] = rejected_skipped
     return _text_result(payload)
 
 
@@ -212,7 +227,7 @@ def handle_message(msg: Any, default_dir: Optional[Path] = None) -> Optional[Dic
     base_dir = Path(default_dir).resolve() if default_dir else Path.cwd().resolve()
 
     def _err(req_id: Any, code: int, message: str) -> Dict[str, Any]:
-        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": redact(message)}}
 
     if not isinstance(msg, dict):
         return _err(None, -32600, "Invalid Request: expected an object.")
@@ -313,7 +328,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         except json.JSONDecodeError as exc:
             out.write(json.dumps({
                 "jsonrpc": "2.0", "id": None,
-                "error": {"code": -32700, "message": f"Parse error: {exc}"},
+                "error": {"code": -32700, "message": redact(f"Parse error: {exc}")},
             }) + "\n")
             out.flush()
             continue
@@ -323,7 +338,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             resp = {
                 "jsonrpc": "2.0",
                 "id": msg.get("id") if isinstance(msg, dict) else None,
-                "error": {"code": -32603, "message": f"Internal error: {exc}"},
+                "error": {"code": -32603, "message": redact(f"Internal error: {exc}")},
             }
         if resp is None:
             continue

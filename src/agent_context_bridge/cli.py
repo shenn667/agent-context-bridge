@@ -15,9 +15,14 @@ from agent_context_bridge.core import (
     record_id,
     record_to_search_dict,
     search_records,
+    load_rejected_patches,
+    append_rejected_patch,
 )
 from agent_context_bridge import get_version
-from agent_context_bridge.audit import MASK as AUDIT_MASK, audit_store, scan_line
+from agent_context_bridge.audit import MASK as AUDIT_MASK, audit_store, scan_line, redact
+from agent_context_bridge.utils import ensure_secure_umask
+
+ensure_secure_umask()
 from agent_context_bridge.hooks import (
     HOOK_TARGETS,
     DEFAULT_MAX_ENTRIES,
@@ -56,19 +61,34 @@ def _require_valid_search_limit(parser: argparse.ArgumentParser, limit) -> int:
 def _check_workspace_dir(parser: argparse.ArgumentParser, workspace: Path, as_json: bool = False) -> None:
     """Exit 1 when --dir points at a non-existent path (no implicit creation)."""
     if not workspace.exists():
-        print(f"error: no such directory: {workspace}", file=sys.stderr)
+        _eprint(f"error: no such directory: {workspace}")
         sys.exit(1)
 
 
 def _not_initialized(workspace: Path) -> None:
-    print(f"ACB not initialized in {workspace} (run 'acb init').", file=sys.stderr)
+    _eprint(f"ACB not initialized in {workspace} (run 'acb init').")
     sys.exit(1)
 
 
+def _safe_log_text(text) -> str:
+    """Redact secrets/PII in log/diagnostic text while preserving structure."""
+    return redact(text)
+
+
 def _trunc_line(text: str, width: int = 100) -> str:
+    text = _safe_log_text(text)
     if len(text) <= width:
         return text
     return text[: max(0, width - 1)] + "…"
+
+
+def _eprint(msg: str) -> None:
+    # Redact dynamic/log content; keep diagnostic usability.
+    print(_safe_log_text(msg), file=sys.stderr)
+
+
+def _oprint(msg: str = "") -> None:
+    print(msg)
 
 
 def main():
@@ -88,6 +108,8 @@ def main():
         version=f"%(prog)s {get_version()}",
         help="Show package version (coherent with git tag vX.Y.Z and pyproject).",
     )
+    parser.add_argument("--status", action="store_true", help="Machine-friendly status alias (use with --json).")
+    parser.add_argument("--json", action="store_true", help="JSON output for top-level --status.")
     subparsers = parser.add_subparsers(dest="command", help="Available subcommands")
 
     # init
@@ -157,6 +179,22 @@ def main():
                               help="Skip interactive confirmation (required non-TTY)")
     prune_parser.add_argument("--json", action="store_true", help="Machine-readable JSON output")
 
+    # rejected-patches (storage for search injection; additive CLI helper)
+    rejected_parser = subparsers.add_parser(
+        "rejected-patches", help="Store/list rejected patches injected by search", parents=[parent_parser]
+    )
+    rejected_sub = rejected_parser.add_subparsers(dest="rejected_action", help="Rejected patches operations")
+    rejected_add = rejected_sub.add_parser("add", help="Append a rejected patch record", parents=[parent_parser])
+    rejected_add.add_argument("--attempt", type=int, required=True, help="Attempt number (>=1)")
+    rejected_add.add_argument("--diff-hash", required=True, help="Diff hash identifier")
+    rejected_add.add_argument("--reason", required=True, help="Why the patch was rejected")
+    rejected_add.add_argument("--regressed", required=True, help="Regression flag (0/1/true/false)")
+    rejected_add.add_argument("--at", required=True, help="ISO-8601 timestamp")
+    rejected_add.add_argument("--json", action="store_true", help="Machine-readable JSON output")
+    rejected_list = rejected_sub.add_parser("list", help="List rejected patches (newest first)", parents=[parent_parser])
+    rejected_list.add_argument("-n", "--limit", type=int, default=10, help="Max items to show")
+    rejected_list.add_argument("--json", action="store_true", help="Machine-readable JSON output")
+
     # hooks
     hooks_parser = subparsers.add_parser(
         "hooks", help="Native agent hooks (Claude SessionStart, Hermes inject)", parents=[parent_parser]
@@ -184,6 +222,10 @@ def main():
 
     args = parser.parse_args()
 
+    if getattr(args, "status", False):
+        args.command = "status"
+        args.json = True
+
     if not args.command:
         parser.print_help()
         sys.exit(0)
@@ -195,10 +237,10 @@ def main():
         try:
             p = store.initialize()
         except OSError as exc:
-            print(f"error: failed to initialize store at {store.bridge_dir}: {exc}", file=sys.stderr)
+            _eprint(f"error: failed to initialize store at {store.bridge_dir}: {exc}")
             sys.exit(1)
-        print(f"✓ Initialized Agent Context Bridge at: {p}")
-        print(f"✓ Context document created: {store.summary_md}")
+        _oprint(f"✓ Initialized Agent Context Bridge at: {p}")
+        _oprint(f"✓ Context document created: {store.summary_md}")
 
     elif args.command == "record":
         try:
@@ -210,12 +252,12 @@ def main():
                 tags=args.tag,
             )
         except ValueError as exc:
-            print(f"error: invalid record: {exc}", file=sys.stderr)
+            _eprint(f"error: invalid record: {exc}")
             sys.exit(2)
         try:
             store.add_record(record)
         except (OSError, ValueError) as exc:
-            print(f"error: failed to record context: {exc}", file=sys.stderr)
+            _eprint(f"error: failed to record context: {exc}")
             sys.exit(1)
         # H2: warn (stderr, non-blocking) when the content looks like a
         # secret/PII — values are stored in clear text. Types only, never
@@ -226,25 +268,23 @@ def main():
         ]))
         if _hits:
             _types = ", ".join(sorted(_hits))
-            print(f"warning: possible secret/PII detected ({_types}). "
-                  f"Values are stored in clear text in records.jsonl; "
-                  f"run 'acb audit' to review.", file=sys.stderr)
-        print(f"✓ Recorded [{record.agent}] {record.topic} ({record.estimated_tokens} tokens)")
+            _eprint(f"warning: possible secret/PII detected ({_types}). Values are stored in clear text in records.jsonl; run 'acb audit' to review.")
+        _oprint(_safe_log_text(f"✓ Recorded [{record.agent}] {record.topic} ({record.estimated_tokens} tokens)"))
 
     elif args.command == "list":
         limit = _require_valid_limit(parser, args.limit)
         try:
             records = store.list_records(limit=limit)
         except OSError as exc:
-            print(f"error: failed to list records: {exc}", file=sys.stderr)
+            _eprint(f"error: failed to list records: {exc}")
             sys.exit(1)
         if not records:
-            print("No shared context records found. Run `agent-bridge record` first.")
+            _oprint("No shared context records found. Run `agent-bridge record` first.")
             return
-        print(f"\n--- Shared Context ({len(records)} recent records) ---")
+        _oprint(f"\n--- Shared Context ({len(records)} recent records) ---")
         for r in records:
-            print(f"[{r.timestamp[:19]}] [{r.agent}] {r.topic}: {r.summary}")
-        print(f"\nFull log: {store.summary_md}")
+            _oprint(_safe_log_text(f"[{r.timestamp[:19]}] [{r.agent}] {r.topic}: {r.summary}"))
+        _oprint(f"\nFull log: {store.summary_md}")
 
     elif args.command == "inject":
         limit = _require_valid_limit(parser, args.limit)
@@ -258,20 +298,20 @@ def main():
         try:
             output = adapter.format_prompt_injection(store, max_entries=limit)
         except OSError as exc:
-            print(f"error: failed to inject context: {exc}", file=sys.stderr)
+            _eprint(f"error: failed to inject context: {exc}")
             sys.exit(1)
         if not output.strip():
-            print("No shared context records found. Run `agent-bridge record` first.")
+            _oprint("No shared context records found. Run `agent-bridge record` first.")
             return
-        print(output)
+        _oprint(output)
 
     elif args.command == "export":
         try:
             snap = store.snapshot()
         except OSError as exc:
-            print(f"error: failed to export snapshot: {exc}", file=sys.stderr)
+            _eprint(f"error: failed to export snapshot: {exc}")
             sys.exit(1)
-        print(json.dumps(snap.to_dict(), indent=2, ensure_ascii=False))
+        sys.stdout.write(json.dumps(snap.to_dict(), indent=2, ensure_ascii=False) + "\n")
 
     elif args.command == "search":
         query = " ".join(args.query or []).strip()
@@ -286,8 +326,9 @@ def main():
                 store, query, limit=limit, tags=args.tag or [], agent=args.agent
             )
         except ValueError as exc:
-            print(f"error: {exc}", file=sys.stderr)
+            _eprint(f"error: {exc}")
             sys.exit(2)
+        rejected_patches, rejected_skipped = load_rejected_patches(store, limit=10)
         if args.json:
             payload = {
                 "version": get_version(),
@@ -295,35 +336,49 @@ def main():
                 "query": query,
                 "count": len(results),
                 "results": [record_to_search_dict(r) for r in results],
+                "rejected_patches": rejected_patches,
             }
             if skipped:
                 payload["skipped"] = skipped
+            if rejected_skipped:
+                payload["rejected_patches_skipped"] = rejected_skipped
             sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
             if skipped:
-                print(f"warning: skipped {skipped} invalid record(s).", file=sys.stderr)
+                _eprint(f"warning: skipped {skipped} invalid record(s).")
+            if rejected_skipped:
+                _eprint(f"warning: skipped {rejected_skipped} invalid rejected patch record(s).")
             return
         if skipped:
-            print(f"warning: skipped {skipped} invalid record(s).", file=sys.stderr)
+            _eprint(f"warning: skipped {skipped} invalid record(s).")
+        if rejected_skipped:
+            _eprint(f"warning: skipped {rejected_skipped} invalid rejected patch record(s).")
         if not results:
-            print(f'No matches for "{query}".')
-            return
-        for r in results:
-            print(_trunc_line(f"* [{r.agent}] {r.topic} \u2014 {r.summary} ({record_id(r)})"))
-        print(f"  {len(results)} result." if len(results) == 1 else f"  {len(results)} results.")
-        if len(results) == 1:
-            only = results[0]
-            if only.tags:
-                print(_trunc_line(f"  Tags: {', '.join(only.tags)}"))
-            print(_trunc_line(f"  Created: {only.timestamp}"))
-            if only.details and str(only.details).strip():
-                print(_trunc_line(f"  Details: {str(only.details).strip()}".replace("\n", " "), width=500))
+            _oprint(_safe_log_text(f'No matches for "{query}".'))
+        else:
+            for r in results:
+                print(_trunc_line(f"* [{r.agent}] {r.topic} \u2014 {r.summary} ({record_id(r)})"))
+            _oprint(f"  {len(results)} result." if len(results) == 1 else f"  {len(results)} results.")
+            if len(results) == 1:
+                only = results[0]
+                if only.tags:
+                    _oprint(_trunc_line(f"  Tags: {', '.join(only.tags)}"))
+                _oprint(_trunc_line(f"  Created: {only.timestamp}"))
+                if only.details and str(only.details).strip():
+                    _oprint(_trunc_line(f"  Details: {str(only.details).strip()}".replace("\n", " "), width=500))
+        if rejected_patches:
+            _oprint(f"Rejected patches ({len(rejected_patches)}):")
+            for rp in rejected_patches:
+                _oprint(_trunc_line(
+                    f"  - attempt={rp.get('attempt')} diff_hash={rp.get('diff_hash')} regressed={rp.get('regressed')} at={rp.get('at')} reason={rp.get('reason')}",
+                    width=200,
+                ))
 
     elif args.command == "status":
         _check_workspace_dir(parser, workspace, as_json=args.json)
         try:
             info = get_status(store)
         except OSError as exc:
-            print(f"error: failed to read status: {exc}", file=sys.stderr)
+            _eprint(f"error: failed to read status: {exc}")
             sys.exit(1)
         skipped = int(info.get("skipped", 0) or 0)
         if args.json:
@@ -332,18 +387,18 @@ def main():
                 payload["skipped"] = skipped
             sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
             if skipped:
-                print(f"warning: skipped {skipped} invalid record(s).", file=sys.stderr)
+                _eprint(f"warning: skipped {skipped} invalid record(s).")
             return
         if skipped:
-            print(f"warning: skipped {skipped} invalid record(s).", file=sys.stderr)
+            _eprint(f"warning: skipped {skipped} invalid record(s).")
         last = info.get("last_updated") or "never"
-        print(f"ACB {info.get('version')}")
-        print(f"Workspace:    {info.get('workspace')}")
-        print(f"Initialized:  {'yes' if info.get('initialized') else 'no'}")
-        print(f"Records:      {info.get('records')}")
-        print(f"Store size:   {info.get('store_bytes')} bytes")
-        print(f"Last updated: {last}")
-        print(f"Targets:      {', '.join(info.get('targets', []))}")
+        _oprint(f"ACB {info.get('version')}")
+        _oprint(f"Workspace:    {info.get('workspace')}")
+        _oprint(f"Initialized:  {'yes' if info.get('initialized') else 'no'}")
+        _oprint(f"Records:      {info.get('records')}")
+        _oprint(f"Store size:   {info.get('store_bytes')} bytes")
+        _oprint(f"Last updated: {last}")
+        _oprint(f"Targets:      {', '.join(info.get('targets', []))}")
 
     elif args.command == "audit":
         _check_workspace_dir(parser, workspace, as_json=args.json)
@@ -352,7 +407,7 @@ def main():
         try:
             report = audit_store(store)
         except OSError as exc:
-            print(f"error: failed to audit store: {exc}", file=sys.stderr)
+            _eprint(f"error: failed to audit store: {exc}")
             sys.exit(1)
         n_records = int(report.get("records", 0))
         counts = dict(report.get("counts", {}))
@@ -371,14 +426,12 @@ def main():
             sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
             sys.exit(0 if clean else 1)
         if clean:
-            print(f"✓ No secrets/PII detected in {n_records} record(s).")
+            _oprint(f"✓ No secrets/PII detected in {n_records} record(s).")
             return
         # Findings: report type/count/lines only — values never printed (masked).
-        print(f"ACB audit: {len(findings)} finding(s) in {n_records} record(s) "
-              f"(values masked [{AUDIT_MASK}]).")
+        _oprint(f"ACB audit: {len(findings)} finding(s) in {n_records} record(s) (values masked [{AUDIT_MASK}]).")
         for f in findings:
-            print(f"  - {f.get('type')}: {f.get('count')} occurrence(s) "
-                  f"on line {f.get('line')} [{AUDIT_MASK}]")
+            _oprint(f"  - {f.get('type')}: {f.get('count')} occurrence(s) on line {f.get('line')} [{AUDIT_MASK}]")
         sys.exit(1)
 
     elif args.command == "prune":
@@ -401,11 +454,11 @@ def main():
         except (ValueError, FileNotFoundError, OSError) as exc:
             msg = str(exc)
             if isinstance(exc, FileNotFoundError):
-                print(msg, file=sys.stderr)
+                _eprint(str(msg))
                 sys.exit(1)
             if "exactly one of" in msg or "must be >=" in msg:
                 parser.error(msg)
-            print(f"error: {exc}", file=sys.stderr)
+            _eprint(f"error: {exc}")
             sys.exit(1)
         n_prune = int(preview.get("pruned", 0))
         n_kept = int(preview.get("kept", 0))
@@ -424,19 +477,19 @@ def main():
                     payload["skipped"] = skipped
                 sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
             else:
-                print(f"Dry run: would prune {n_prune} record(s).")
+                _oprint(f"Dry run: would prune {n_prune} record(s).")
                 for pid in preview.get("ids", []):
-                    print(f"  - {pid}")
+                    _oprint(f"  - {pid}")
             if skipped:
-                print(f"warning: skipped {skipped} invalid record(s).", file=sys.stderr)
+                _eprint(f"warning: skipped {skipped} invalid record(s).")
             return
         # Real deletion requires confirmation.
         if not args.yes:
             if not sys.stdin.isatty():
-                print("error: refusing without --yes in non-interactive mode "
-                      "(use --dry-run to preview or --yes to confirm).", file=sys.stderr)
+                _eprint("error: refusing without --yes in non-interactive mode (use --dry-run to preview or --yes to confirm).")
                 sys.exit(2)
-            print(f"Prune {n_prune} record(s)? [y/N] ", end="", file=sys.stderr)
+            sys.stderr.write(redact(f"Prune {n_prune} record(s)? [y/N] "))
+            sys.stderr.flush()
             try:
                 answer = input().strip().lower()
             except (EOFError, OSError):
@@ -453,7 +506,7 @@ def main():
                     }
                     sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
                 else:
-                    print("Aborted, 0 pruned.")
+                    _oprint("Aborted, 0 pruned.")
                 return
         try:
             result = prune_records(
@@ -461,7 +514,7 @@ def main():
                 tags=args.tag or [], dry_run=False,
             )
         except (ValueError, FileNotFoundError, OSError) as exc:
-            print(f"error: {exc}", file=sys.stderr)
+            _eprint(f"error: {exc}")
             sys.exit(1)
         skipped = int(result.get("skipped", 0) or 0)
         if args.json:
@@ -477,9 +530,65 @@ def main():
                 payload["skipped"] = skipped
             sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
         else:
-            print(f"Pruned {int(result.get('pruned', 0))} record(s), kept {int(result.get('kept', 0))}.")
+            _oprint(f"Pruned {int(result.get('pruned', 0))} record(s), kept {int(result.get('kept', 0))}.")
         if skipped:
-            print(f"warning: skipped {skipped} invalid record(s).", file=sys.stderr)
+            _eprint(f"warning: skipped {skipped} invalid record(s).")
+
+    elif args.command == "rejected-patches":
+        action = getattr(args, "rejected_action", None)
+        if action == "add":
+            patch = {
+                "attempt": args.attempt,
+                "diff_hash": args.diff_hash,
+                "reason": args.reason,
+                "regressed": args.regressed,
+                "at": args.at,
+            }
+            try:
+                normalized = append_rejected_patch(store, patch)
+            except (ValueError, OSError) as exc:
+                _eprint(f"error: {exc}")
+                sys.exit(2 if isinstance(exc, ValueError) else 1)
+            if args.json:
+                sys.stdout.write(json.dumps({
+                    "version": get_version(),
+                    "command": "rejected-patches",
+                    "action": "add",
+                    "rejected_patch": normalized,
+                }, ensure_ascii=False) + "\n")
+            else:
+                _oprint(_safe_log_text(f"✓ Recorded rejected patch attempt={normalized['attempt']} diff_hash={normalized['diff_hash']}"))
+            return
+        if action == "list":
+            limit = _require_valid_limit(parser, args.limit)
+            items, skipped = load_rejected_patches(store, limit=limit)
+            if args.json:
+                payload = {
+                    "version": get_version(),
+                    "command": "rejected-patches",
+                    "action": "list",
+                    "count": len(items),
+                    "rejected_patches": items,
+                }
+                if skipped:
+                    payload["skipped"] = skipped
+                sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                if skipped:
+                    print(f"warning: skipped {skipped} invalid rejected patch record(s).", file=sys.stderr)
+                return
+            if skipped:
+                print(f"warning: skipped {skipped} invalid rejected patch record(s).", file=sys.stderr)
+            if not items:
+                _oprint("No rejected patches found.")
+                return
+            for rp in items:
+                _oprint(_trunc_line(
+                    f"- attempt={rp.get('attempt')} diff_hash={rp.get('diff_hash')} regressed={rp.get('regressed')} at={rp.get('at')} reason={rp.get('reason')}",
+                    width=200,
+                ))
+            return
+        rejected_parser.print_help()
+        sys.exit(0)
 
     elif args.command == "hooks":
         action = args.hooks_action
@@ -489,14 +598,14 @@ def main():
                 try:
                     settings_path = install_claude_hook(workspace, max_entries=max_entries)
                 except OSError as exc:
-                    print(f"error: failed to install Claude hook: {exc}", file=sys.stderr)
+                    _eprint(f"error: failed to install Claude hook: {exc}")
                     sys.exit(1)
-                print(f"✓ Claude SessionStart hook installed: {settings_path}")
-                print(f"  command: {hook_command('claude', max_entries)}")
+                _oprint(f"✓ Claude SessionStart hook installed: {settings_path}")
+                _oprint(f"  command: {hook_command('claude', max_entries)}")
             else:
-                print(render_claude_settings_snippet(max_entries=max_entries))
+                _oprint(render_claude_settings_snippet(max_entries=max_entries))
         elif action == "hermes":
-            print(hermes_wiring_snippet())
+            _oprint(hermes_wiring_snippet())
         elif action == "run":
             # Drain hook payload on stdin (Claude SessionStart JSON); content is
             # intentionally ignored (never interpolated). Bounded read (M2: 1 Mo
@@ -512,13 +621,12 @@ def main():
             try:
                 output = run_hook_injection(workspace, target=args.target, max_entries=limit)
             except ValueError as exc:
-                print(f"error: {exc}", file=sys.stderr)
+                _eprint(f"error: {exc}")
                 sys.exit(2)
             if not output.strip():
-                print("No shared context records found. Run `agent-bridge record` first.",
-                      file=sys.stderr)
+                _eprint("No shared context records found. Run `agent-bridge record` first.")
                 sys.exit(0)
-            print(output)
+            _oprint(output)
         else:
             hooks_parser.print_help()
             sys.exit(0)

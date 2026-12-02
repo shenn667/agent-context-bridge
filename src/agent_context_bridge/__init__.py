@@ -4,7 +4,7 @@ Universal, zero-dependency context & memory bridge for multi-agent workflows.
 Enables transparent context handoff between Hermes Agent, Claude Code, OpenCode, and Codex.
 """
 
-__version__ = "0.3.2"
+__version__ = "0.4.0"
 __author__ = "shenn667"
 
 
@@ -37,6 +37,7 @@ from agent_context_bridge.adapters import (
     OpenCodeAdapter,
     CodexAdapter,
 )
+from agent_context_bridge.audit import redact
 
 __all__ = [
     "ContextRecord",
@@ -47,4 +48,5 @@ __all__ = [
     "OpenCodeAdapter",
     "CodexAdapter",
     "get_version",
+    "redact",
 ]

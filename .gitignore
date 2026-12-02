@@ -9,4 +9,5 @@ dist/
 build/
 *.egg-info/
 .agent_bridge/
+.claude/
 .DS_Store
