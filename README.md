@@ -216,6 +216,6 @@ pytest -v   # 92/92 green on v0.3.2
 ## 📄 License
 
 Open-source under the [MIT License](LICENSE).
-Authored by **shenn667** ([lehdev@yandex.com](mailto:lehdev@yandex.com)).
+Authored by **shenn667**.
 
 <!-- mcp-name: io.github.shenn667/agent-context-bridge -->

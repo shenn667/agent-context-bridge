@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [
-    { name = "shenn667", email = "lehdev@yandex.com" }
+    { name = "shenn667" }
 ]
 keywords = [
     "agents",

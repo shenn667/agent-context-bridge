@@ -9,7 +9,7 @@
 ## Reporting a vulnerability
 
 Please **do not** open a public issue for security reports.
-Contact the maintainer directly: <lehdev@yandex.com>.
+Report vulnerabilities privately via GitHub Security Advisories: https://github.com/shenn667/agent-context-bridge/security/advisories/new.
 
 Include: description, impact, minimal reproduction, and affected version.
 We aim to acknowledge within 72h and ship a fix as a patch release.
