@@ -100,6 +100,13 @@ def main():
     parser = argparse.ArgumentParser(
         prog="agent-bridge",
         description="Agent Context Bridge (ACB) — Universal memory & context handoff for coding agents.",
+        epilog=(
+            "Examples:\n"
+            "  acb init\n"
+            "  acb add \"Enforced JWT bearer token validation.\"\n"
+            "  acb search \"JWT\" --limit 5"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
         parents=[parent_parser],
     )
     parser.add_argument(
