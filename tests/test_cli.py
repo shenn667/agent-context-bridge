@@ -38,3 +38,10 @@ def test_cli_execution(tmp_path: Path):
     res = subprocess.run([*cmd_base, "export"], capture_output=True, text=True, env=env)
     assert res.returncode == 0
     assert '"total_tokens":' in res.stdout
+
+    # --help includes Examples
+    res = subprocess.run([*cmd_base, "--help"], capture_output=True, text=True, env=env)
+    assert res.returncode == 0
+    assert "Examples:" in res.stdout
+    assert "acb init" in res.stdout
+    assert "acb search" in res.stdout
