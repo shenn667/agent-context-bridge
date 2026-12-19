@@ -38,6 +38,7 @@ class HermesAdapter(BaseAgentAdapter):
     """Adapter for Nous Research Hermes Agent."""
 
     def format_prompt_injection(self, store: MemoryStore, max_entries: int = 5) -> str:
+        """Render recent records as a Hermes shared-memory block, or return an empty string."""
         max_entries = _normalize_max_entries(max_entries)
         if max_entries <= 0:
             return ""
@@ -58,6 +59,7 @@ class ClaudeCodeAdapter(BaseAgentAdapter):
     """Adapter for Anthropic Claude Code SessionStart hooks."""
 
     def format_prompt_injection(self, store: MemoryStore, max_entries: int = 5) -> str:
+        """Render recent records as Claude Code session context, or return an empty string."""
         max_entries = _normalize_max_entries(max_entries)
         if max_entries <= 0:
             return ""
@@ -77,6 +79,7 @@ class OpenCodeAdapter(BaseAgentAdapter):
     """Adapter for OpenCode System Prompt Transformer."""
 
     def format_prompt_injection(self, store: MemoryStore, max_entries: int = 5) -> str:
+        """Render recent records as an OpenCode context block, or return an empty string."""
         max_entries = _normalize_max_entries(max_entries)
         if max_entries <= 0:
             return ""
@@ -93,6 +96,7 @@ class CodexAdapter(BaseAgentAdapter):
     """Adapter for Codex CLI environments."""
 
     def format_prompt_injection(self, store: MemoryStore, max_entries: int = 5) -> str:
+        """Render recent records as a Codex shared-state block, or return an empty string."""
         max_entries = _normalize_max_entries(max_entries)
         if max_entries <= 0:
             return ""
