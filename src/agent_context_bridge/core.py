@@ -491,6 +491,7 @@ class ContextRecord:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ContextRecord":
+        """Restore a record from stored fields, filling in omitted optional values."""
         return cls(
             agent=data.get("agent", "unknown"),
             topic=data.get("topic", "general"),
@@ -512,9 +513,11 @@ class BridgeSnapshot:
 
     @property
     def total_tokens(self) -> int:
+        """Sum the estimated token counts of the included records."""
         return sum(r.estimated_tokens for r in self.records)
 
     def to_dict(self) -> Dict[str, Any]:
+        """Return the snapshot metadata and serialized context records."""
         return {
             "version": self.version,
             "project_root": self.project_root,
@@ -528,6 +531,7 @@ class MemoryStore:
     """Local, offline file-backed context store for agents."""
 
     def __init__(self, workspace_path: Optional[Path] = None):
+        """Select a workspace, defaulting to the current working directory."""
         self.workspace = Path(workspace_path or Path.cwd()).resolve()
         self.bridge_dir = self.workspace / ".agent_bridge"
         self.records_file = self.bridge_dir / "records.jsonl"

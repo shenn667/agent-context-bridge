@@ -168,6 +168,27 @@ acb inject --target hermes   # Hermes system context
 acb inject --target opencode # OpenCode
 ```
 
+### Render local context from Python
+
+This example stores a synthetic record and renders the hook text in a temporary workspace. It does not install a hook.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from agent_context_bridge.core import ContextRecord, MemoryStore
+from agent_context_bridge.hooks import run_hook_injection
+
+with TemporaryDirectory() as directory:
+    workspace = Path(directory)
+    with patch.dict("os.environ", {"ACB_STATE_DIR": str(workspace / "state")}):
+        store = MemoryStore(workspace)
+        store.initialize()
+        store.add_record(ContextRecord(agent="demo", topic="Testing", summary="Use offline fixtures."))
+        print(run_hook_injection(workspace, target="codex", max_entries=1))
+```
+
 ---
 
 ## ✅ Local demo (3 commands)
